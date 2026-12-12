@@ -38,7 +38,7 @@ var knownHTTPMethods = map[string]attribute.KeyValue{
 // normalizeHTTPMethod returns the http.request.method attribute for method. Unknown methods map
 // to "_OTHER" so that clients cannot create unbounded metric series or span names; known is false
 // in that case and callers should record the raw value as http.request.method_original.
-func normalizeHTTPMethod(method string) (attr attribute.KeyValue, known bool) {
+func normalizeHTTPMethod(method string) (attribute.KeyValue, bool) {
 	if attr, ok := knownHTTPMethods[method]; ok {
 		return attr, true
 	}
@@ -78,13 +78,14 @@ type readCloser struct {
 }
 
 // debugRequestBody captures the request body for debug logging and restores it for the next handler.
-// At most maxLogBodySize+1 bytes are buffered in memory. If the body is larger, it is not captured
-// (captured is false) and the next handler still receives the complete, unmodified stream.
+// At most maxLogBodySize+1 bytes are buffered in memory.
+// It returns the body, whether it was captured (false if it is too large; the next handler still
+// receives the complete, unmodified stream), and the read error, if any.
 func debugRequestBody(
 	w http.ResponseWriter,
 	r *http.Request,
 	logger *slog.Logger,
-) (body string, captured bool, err error) {
+) (string, bool, error) {
 	if r.ContentLength > maxLogBodySize {
 		return "", false, nil
 	}

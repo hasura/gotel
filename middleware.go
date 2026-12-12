@@ -37,6 +37,7 @@ func NewTracingMiddleware(
 	tmOptions := &tracingMiddlewareOptions{
 		DebugPaths:           []string{"/metrics", "/health", "/healthz"},
 		SensitiveQueryParams: otelutils.DefaultSensitiveQueryParams,
+		RouteFunc:            ServeMuxRoute,
 	}
 
 	for _, option := range options {
@@ -110,7 +111,7 @@ func NewTracingMiddleware(
 }
 
 // ServeHTTP handles and responds to an HTTP request.
-func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
+func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,gocyclo,cyclop,funlen,maintidx
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
@@ -119,23 +120,44 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 	span := trace.SpanFromContext(ctx)
 	urlPath := strings.ToLower(r.URL.Path)
 
+	// r.URL.Scheme is empty for server requests; TLS tells us whether this is HTTPS.
 	urlScheme := r.URL.Scheme
 	if urlScheme == "" {
 		urlScheme = "http"
+		if r.TLS != nil {
+			urlScheme = "https"
+		}
 	}
-
-	_, port, _ := otelutils.SplitHostPort(r.Host, urlScheme)
 
 	methodAttr, knownMethod := normalizeHTTPMethod(r.Method)
 
 	metricAttrs := []attribute.KeyValue{
 		methodAttr,
 		semconv.URLScheme(urlScheme),
-		semconv.ServerAddress(r.Host),
-		semconv.ServerPort(port),
 	}
 
-	if !slices.Contains(tm.Options.DebugPaths, urlPath) {
+	// server.address and server.port come from the client-controlled Host header, so they are
+	// opt-in on metrics (as in the semantic conventions) to avoid unbounded series. They are
+	// always set on the span, which is per request.
+	serverAttrs := make([]attribute.KeyValue, 0, 2)
+
+	serverHost, serverPort, _ := otelutils.SplitHostPort(r.Host, urlScheme)
+	if serverHost != "" {
+		serverAttrs = append(serverAttrs, semconv.ServerAddress(serverHost))
+	}
+
+	if serverPort > 0 {
+		serverAttrs = append(serverAttrs, semconv.ServerPort(serverPort))
+	}
+
+	if tm.Options.ServerAddressMetrics {
+		metricAttrs = append(metricAttrs, serverAttrs...)
+	}
+
+	// For debug paths no server span is started, and span is the parent span from the context.
+	ownSpan := !slices.Contains(tm.Options.DebugPaths, urlPath)
+
+	if ownSpan {
 		ctx, span = tm.Exporters.Tracer.Start(
 			otel.GetTextMapPropagator().
 				Extract(r.Context(), propagation.HeaderCarrier(r.Header)),
@@ -161,6 +183,10 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 	// See: https://opentelemetry.io/docs/specs/semconv/http/http-spans/#http-server-semantic-conventions
 	span.SetAttributes(metricAttrs...)
 	span.SetAttributes(semconv.ClientAddress(r.RemoteAddr))
+
+	if !tm.Options.ServerAddressMetrics {
+		span.SetAttributes(serverAttrs...)
+	}
 
 	if !knownMethod {
 		// Spans are per request, so the raw value is safe to keep here for debugging.
@@ -212,14 +238,14 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		ww             WrapResponseWriter
 		responseReader *cappedBuffer
 		bodyStr        string
+		// rr is the request passed to the next handler; it is set just before calling it.
+		rr *http.Request
 	)
 
 	if tm.Options.ResponseWriterWrapperFunc != nil {
 		ww = tm.Options.ResponseWriterWrapperFunc(w, r.ProtoMajor)
 	} else {
-		ww = &basicWriter{
-			ResponseWriter: w,
-		}
+		ww = NewWrapResponseWriter(w, r.ProtoMajor)
 	}
 
 	if isDebug {
@@ -241,6 +267,18 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		latency := time.Since(start).Seconds()
 
 		metricAttrs = append(metricAttrs, statusCodeAttr)
+
+		// The route is known only after routing, which may happen in the next handler.
+		if route := tm.Options.resolveRoute(r, rr); route != "" {
+			routeAttr := semconv.HTTPRoute(route)
+			metricAttrs = append(metricAttrs, routeAttr)
+			span.SetAttributes(routeAttr)
+
+			if ownSpan && !tm.Options.HighCardinalitySpans {
+				span.SetName(spanMethodName(r.Method, knownMethod) + " " + route)
+			}
+		}
+
 		metricAttrSet := metric.WithAttributeSet(attribute.NewSet(metricAttrs...))
 
 		if requestBodySize > 0 {
@@ -335,13 +373,15 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		if statusCode >= http.StatusBadRequest {
 			message := http.StatusText(statusCode)
 
-			logger.LogAttrs(ctx, slog.LevelError, message, logAttrs...)
+			// This is an access log, so request data is logged by design. slog handlers encode
+			// attribute values, so they cannot inject log records.
+			logger.LogAttrs(ctx, slog.LevelError, message, logAttrs...) //nolint:gosec
 			span.SetStatus(codes.Error, message)
 
 			return
 		}
 
-		logger.LogAttrs(ctx, successLevel, http.StatusText(statusCode), logAttrs...)
+		logger.LogAttrs(ctx, successLevel, http.StatusText(statusCode), logAttrs...) //nolint:gosec
 		span.SetStatus(codes.Ok, "")
 	}
 
@@ -387,7 +427,9 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 			// Writing a second status line and appending JSON to a partially sent
 			// response would corrupt it, so only write the error body if nothing was sent.
 			if !headerWritten {
-				writePanicResponse(w, r, statusCode, requestID, err, tm.Options.ExposePanicDetails, logger)
+				writePanicResponse(
+					w, r, statusCode, requestID, err, tm.Options.ExposePanicDetails, logger,
+				)
 			}
 
 			// Record the panic as an exception event (exception.type / exception.message).
@@ -402,7 +444,7 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		}
 	}()
 
-	rr := r.WithContext(otelutils.NewContextWithLogger(ctx, tm.Exporters.Logger.With(
+	rr = r.WithContext(otelutils.NewContextWithLogger(ctx, tm.Exporters.Logger.With(
 		slog.String("request_id", requestID),
 	)))
 
@@ -425,9 +467,75 @@ type tracingMiddlewareOptions struct {
 	SensitiveQueryParams      []string
 	ResponseWriterWrapperFunc NewWrapResponseWriterFunc
 	CustomAttributesFunc      CustomAttributesFunc
+	RouteFunc                 RouteFunc
 	HighCardinalitySpans      bool
 	HighCardinalityMetrics    bool
 	ExposePanicDetails        bool
+	ServerAddressMetrics      bool
+}
+
+// RouteFunc returns the matched route template of a request, such as "/users/{id}", for the
+// http.route attribute, or an empty string if it is unknown. It is called after the next
+// handler returns, so routers that record the match on the request or its context can be read.
+type RouteFunc func(r *http.Request) string
+
+// ServeMuxRoute is the default RouteFunc. It reads the pattern matched by http.ServeMux
+// (Go 1.22+) and strips the method and host, so "GET example.com/users/{id}" becomes
+// "/users/{id}". The "{$}" exact-match marker is removed.
+func ServeMuxRoute(r *http.Request) string {
+	start := strings.IndexByte(r.Pattern, '/')
+	if start < 0 {
+		return ""
+	}
+
+	return strings.TrimSuffix(r.Pattern[start:], "{$}")
+}
+
+// resolveRoute returns the route of the request. next is the request passed to the next handler,
+// which carries the pattern when the router runs after this middleware; it may be nil if the
+// middleware returned before calling the next handler.
+func (opts *tracingMiddlewareOptions) resolveRoute(original, next *http.Request) string {
+	if opts.RouteFunc == nil {
+		return ""
+	}
+
+	if next != nil {
+		if route := opts.RouteFunc(next); route != "" {
+			return route
+		}
+	}
+
+	return opts.RouteFunc(original)
+}
+
+// spanMethodName returns the method for span names: unknown methods are named "HTTP",
+// as the semantic conventions require, so that clients cannot create arbitrary span names.
+func spanMethodName(method string, knownMethod bool) string {
+	if !knownMethod {
+		return "HTTP"
+	}
+
+	return method
+}
+
+// WithRouteFunc sets the function that resolves the http.route attribute, which is added to spans
+// and metrics and used in the span name ("{method} {route}") unless high cardinality spans are on.
+// The default is ServeMuxRoute. For other routers, return their route template, e.g. with chi:
+// chi.RouteContext(r.Context()).RoutePattern(). Pass nil to disable.
+func WithRouteFunc(fn RouteFunc) TracingMiddlewareOption {
+	return func(tmo *tracingMiddlewareOptions) {
+		tmo.RouteFunc = fn
+	}
+}
+
+// WithServerAddressMetrics sets whether server.address and server.port are added to metrics.
+// They are always set on spans. It is disabled by default, as in the semantic conventions,
+// because the values come from the client-controlled Host header and can create unbounded
+// metric series. Enable it only behind a proxy that restricts the Host header.
+func WithServerAddressMetrics(enabled bool) TracingMiddlewareOption {
+	return func(tmo *tracingMiddlewareOptions) {
+		tmo.ServerAddressMetrics = enabled
+	}
 }
 
 // writePanicResponse writes an RFC 9457 problem details response for a recovered panic.
@@ -553,11 +661,11 @@ func ResponseWriterWrapperFunc(wrapper NewWrapResponseWriterFunc) TracingMiddlew
 
 // getRequestSpanName builds the span name. Following the semantic conventions, unknown methods
 // are named "HTTP" so that clients cannot create arbitrary span names.
-func (opts *tracingMiddlewareOptions) getRequestSpanName(req *http.Request, knownMethod bool) string {
-	method := req.Method
-	if !knownMethod {
-		method = "HTTP"
-	}
+func (opts *tracingMiddlewareOptions) getRequestSpanName(
+	req *http.Request,
+	knownMethod bool,
+) string {
+	method := spanMethodName(req.Method, knownMethod)
 
 	if !opts.HighCardinalitySpans {
 		return method

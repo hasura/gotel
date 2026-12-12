@@ -1,8 +1,10 @@
 package gotel
 
 import (
+	"bufio"
 	"bytes"
 	"io"
+	"net"
 	"net/http"
 )
 
@@ -159,3 +161,136 @@ func (b *basicWriter) maybeWriteHeader() {
 		b.WriteHeader(http.StatusOK)
 	}
 }
+
+// NewWrapResponseWriter wraps w in a WrapResponseWriter that keeps the optional interfaces of w,
+// so handlers that type-assert the writer keep working through the middleware. http.Flusher,
+// http.Hijacker and io.ReaderFrom are exposed only when w implements them, so a capability is
+// never advertised that the underlying writer lacks. Handlers can also use http.ResponseController,
+// which reaches the original writer through Unwrap. It is the default wrapper of the tracing
+// middleware; protoMajor is accepted for compatibility with NewWrapResponseWriterFunc.
+func NewWrapResponseWriter(w http.ResponseWriter, _ int) WrapResponseWriter {
+	_, isFlusher := w.(http.Flusher)
+	_, isHijacker := w.(http.Hijacker)
+	_, isReaderFrom := w.(io.ReaderFrom)
+
+	bw := basicWriter{ResponseWriter: w}
+
+	switch {
+	case isFlusher && isHijacker && isReaderFrom:
+		// net/http HTTP/1.x responses.
+		return &fancyWriter{bw}
+	case isFlusher && isHijacker:
+		return &flushHijackWriter{bw}
+	case isFlusher:
+		// net/http HTTP/2 responses and httptest.ResponseRecorder.
+		return &flushWriter{bw}
+	case isHijacker:
+		return &hijackWriter{bw}
+	default:
+		return &bw
+	}
+}
+
+// flush sends buffered data to the client. Like net/http, flushing before any write sends a 200 header.
+func (b *basicWriter) flush() {
+	if b.discard {
+		return
+	}
+
+	b.maybeWriteHeader()
+	b.ResponseWriter.(http.Flusher).Flush() //nolint:forcetypeassert
+}
+
+// hijack hands the connection over to the handler, e.g. for a WebSocket upgrade. The response is
+// then recorded as 101 Switching Protocols unless a status was already written, because the
+// middleware no longer sees what is sent on the connection.
+func (b *basicWriter) hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := b.ResponseWriter.(http.Hijacker).Hijack() //nolint:forcetypeassert
+	if err == nil && !b.wroteHeader {
+		b.code = http.StatusSwitchingProtocols
+		b.wroteHeader = true
+	}
+
+	return conn, rw, err
+}
+
+// readFrom lets io.Copy use the underlying ReaderFrom (e.g. sendfile) when nothing needs to observe
+// the body. When teeing or discarding, it goes through Write instead so the body is still handled.
+func (b *basicWriter) readFrom(r io.Reader) (int64, error) {
+	if b.tee != nil || b.discard {
+		return io.Copy(b, r)
+	}
+
+	b.maybeWriteHeader()
+
+	n, err := b.ResponseWriter.(io.ReaderFrom).ReadFrom(r) //nolint:forcetypeassert
+	b.bytes += int(n)
+
+	return n, err
+}
+
+// flushWriter is a basicWriter that implements http.Flusher.
+type flushWriter struct {
+	basicWriter
+}
+
+// Flush implements http.Flusher.
+func (f *flushWriter) Flush() {
+	f.flush()
+}
+
+// hijackWriter is a basicWriter that implements http.Hijacker.
+type hijackWriter struct {
+	basicWriter
+}
+
+// Hijack implements http.Hijacker.
+func (f *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return f.hijack()
+}
+
+// flushHijackWriter is a basicWriter that implements http.Flusher and http.Hijacker.
+type flushHijackWriter struct {
+	basicWriter
+}
+
+// Flush implements http.Flusher.
+func (f *flushHijackWriter) Flush() {
+	f.flush()
+}
+
+// Hijack implements http.Hijacker.
+func (f *flushHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return f.hijack()
+}
+
+// fancyWriter is a basicWriter that implements http.Flusher, http.Hijacker and io.ReaderFrom.
+type fancyWriter struct {
+	basicWriter
+}
+
+// Flush implements http.Flusher.
+func (f *fancyWriter) Flush() {
+	f.flush()
+}
+
+// Hijack implements http.Hijacker.
+func (f *fancyWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return f.hijack()
+}
+
+// ReadFrom implements io.ReaderFrom.
+func (f *fancyWriter) ReadFrom(r io.Reader) (int64, error) {
+	return f.readFrom(r)
+}
+
+var (
+	_ WrapResponseWriter = (*basicWriter)(nil)
+	_ http.Flusher       = (*flushWriter)(nil)
+	_ http.Hijacker      = (*hijackWriter)(nil)
+	_ http.Flusher       = (*flushHijackWriter)(nil)
+	_ http.Hijacker      = (*flushHijackWriter)(nil)
+	_ http.Flusher       = (*fancyWriter)(nil)
+	_ http.Hijacker      = (*fancyWriter)(nil)
+	_ io.ReaderFrom      = (*fancyWriter)(nil)
+)
