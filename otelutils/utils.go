@@ -77,26 +77,12 @@ var DefaultSensitiveQueryParams = []string{
 
 var errInvalidHostPort = errors.New("invalid host port")
 
-// NewStringSet normalizes the input strings with NormalizeStrings and returns them as a set.
-// Empty strings are dropped.
-func NewStringSet(values []string) map[string]struct{} {
-	result := make(map[string]struct{}, len(values))
-
-	for _, value := range NormalizeStrings(values) {
-		if value != "" {
-			result[value] = struct{}{}
-		}
-	}
-
-	return result
-}
-
 // RedactURL returns the URL as a string with the values of sensitive query parameters
 // replaced by MaskString. Parameter names are compared case-insensitively against
-// sensitiveParams, whose keys must be lower-case (see NewStringSet).
+// sensitiveParams, which must be lower-case (see NormalizeStrings).
 // The order and encoding of the other parameters are preserved, and any password in the
 // user info is masked as in url.URL.Redacted.
-func RedactURL(u *url.URL, sensitiveParams map[string]struct{}) string {
+func RedactURL(u *url.URL, sensitiveParams ...string) string {
 	if u == nil {
 		return ""
 	}
@@ -116,7 +102,7 @@ func RedactURL(u *url.URL, sensitiveParams map[string]struct{}) string {
 	return clone.Redacted()
 }
 
-func redactRawQuery(rawQuery string, sensitiveParams map[string]struct{}) (string, bool) {
+func redactRawQuery(rawQuery string, sensitiveParams []string) (string, bool) {
 	var (
 		builder strings.Builder
 		changed bool
@@ -136,7 +122,7 @@ func redactRawQuery(rawQuery string, sensitiveParams map[string]struct{}) (strin
 			key = rawKey
 		}
 
-		if _, ok := sensitiveParams[strings.ToLower(key)]; ok && hasValue {
+		if hasValue && slices.Contains(sensitiveParams, strings.ToLower(key)) {
 			builder.WriteString(rawKey)
 			builder.WriteByte('=')
 			builder.WriteString(MaskString)

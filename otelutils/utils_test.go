@@ -649,12 +649,12 @@ func TestNormalizeStrings(t *testing.T) {
 }
 
 func TestRedactURL(t *testing.T) {
-	defaults := NewStringSet(DefaultSensitiveQueryParams)
+	defaults := DefaultSensitiveQueryParams
 
 	testCases := []struct {
 		Name     string
 		Input    string
-		Params   map[string]struct{}
+		Params   []string
 		Expected string
 	}{
 		{
@@ -702,13 +702,13 @@ func TestRedactURL(t *testing.T) {
 		{
 			Name:     "custom params replace defaults",
 			Input:    "/path?token=a&tenant=b",
-			Params:   NewStringSet([]string{" Tenant "}),
+			Params:   []string{"tenant"},
 			Expected: "/path?token=a&tenant=[REDACTED]",
 		},
 		{
-			Name:     "empty set disables redaction",
+			Name:     "empty list disables redaction",
 			Input:    "/path?token=a",
-			Params:   NewStringSet(nil),
+			Params:   nil,
 			Expected: "/path?token=a",
 		},
 		{
@@ -726,13 +726,13 @@ func TestRedactURL(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if got := RedactURL(u, tc.Params); got != tc.Expected {
+			if got := RedactURL(u, tc.Params...); got != tc.Expected {
 				t.Errorf("expected %q, got %q", tc.Expected, got)
 			}
 		})
 	}
 
-	if got := RedactURL(nil, defaults); got != "" {
+	if got := RedactURL(nil, defaults...); got != "" {
 		t.Errorf("expected empty string for nil URL, got %q", got)
 	}
 }

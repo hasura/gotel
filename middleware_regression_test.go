@@ -318,6 +318,7 @@ func TestMiddlewareRedactsQueryParams(t *testing.T) {
 	testCases := []struct {
 		Name     string
 		Options  []TracingMiddlewareOption
+		Query    string
 		Expected string
 	}{
 		{
@@ -334,13 +335,24 @@ func TestMiddlewareRedactsQueryParams(t *testing.T) {
 			Options:  []TracingMiddlewareOption{WithSensitiveQueryParams([]string{})},
 			Expected: "/x?access_token=abc&tenant=acme",
 		},
+		{
+			Name:     "blank names are ignored",
+			Options:  []TracingMiddlewareOption{WithSensitiveQueryParams([]string{"", "  ", "tenant"})},
+			Query:    "?=empty-key&tenant=acme",
+			Expected: "/x?=empty-key&tenant=[REDACTED]",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.Name, func(t *testing.T) {
+			query := tc.Query
+			if query == "" {
+				query = "?access_token=abc&tenant=acme"
+			}
+
 			mw, buf := newRegressionMiddleware(t, slog.LevelInfo, handler, tc.Options...)
 			mw.ServeHTTP(httptest.NewRecorder(),
-				httptest.NewRequest(http.MethodGet, "/x?access_token=abc&tenant=acme", nil))
+				httptest.NewRequest(http.MethodGet, "/x"+query, nil))
 
 			request, _ := lastHTTPLog(t, buf)["request"].(map[string]any)
 			if request["url"] != tc.Expected {

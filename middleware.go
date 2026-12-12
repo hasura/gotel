@@ -36,7 +36,7 @@ func NewTracingMiddleware(
 ) func(http.Handler) http.Handler {
 	tmOptions := &tracingMiddlewareOptions{
 		DebugPaths:           []string{"/metrics", "/health", "/healthz"},
-		SensitiveQueryParams: otelutils.NewStringSet(otelutils.DefaultSensitiveQueryParams),
+		SensitiveQueryParams: otelutils.DefaultSensitiveQueryParams,
 	}
 
 	for _, option := range options {
@@ -182,7 +182,7 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		protocolAttr,
 	)
 
-	redactedURL := otelutils.RedactURL(r.URL, tm.Options.SensitiveQueryParams)
+	redactedURL := otelutils.RedactURL(r.URL, tm.Options.SensitiveQueryParams...)
 
 	span.SetAttributes(
 		protocolAttr,
@@ -422,7 +422,7 @@ type tracingMiddlewareOptions struct {
 	AllowedRequestHeaders     []string
 	AllowedResponseHeaders    []string
 	SensitivePatterns         []string
-	SensitiveQueryParams      map[string]struct{}
+	SensitiveQueryParams      []string
 	ResponseWriterWrapperFunc NewWrapResponseWriterFunc
 	CustomAttributesFunc      CustomAttributesFunc
 	HighCardinalitySpans      bool
@@ -511,7 +511,11 @@ func WithSensitivePatterns(patterns []string) TracingMiddlewareOption {
 // Pass an empty slice to disable query parameter redaction.
 func WithSensitiveQueryParams(names []string) TracingMiddlewareOption {
 	return func(tmo *tracingMiddlewareOptions) {
-		tmo.SensitiveQueryParams = otelutils.NewStringSet(names)
+		// Drop blank names so an entry like "" cannot match a parameter with an empty key.
+		tmo.SensitiveQueryParams = slices.DeleteFunc(
+			otelutils.NormalizeStrings(names),
+			func(name string) bool { return name == "" },
+		)
 	}
 }
 
