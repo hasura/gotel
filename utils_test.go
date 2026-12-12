@@ -43,7 +43,7 @@ func TestGetRequestID(t *testing.T) {
 		req := httptest.NewRequest("GET", "/test", nil)
 		req.Header.Set("x-request-id", "test-request-id")
 
-		requestID := getRequestID(req)
+		requestID := getRequestID(req.Context(), req.Header)
 		if requestID != "test-request-id" {
 			t.Errorf("expected 'test-request-id', got '%s'", requestID)
 		}
@@ -58,7 +58,7 @@ func TestGetRequestID(t *testing.T) {
 		}))
 		req = req.WithContext(ctx)
 
-		requestID := getRequestID(req)
+		requestID := getRequestID(req.Context(), req.Header)
 		if requestID != "0102030405060708090a0b0c0d0e0f10" {
 			t.Errorf("expected trace ID '0102030405060708090a0b0c0d0e0f10', got '%s'", requestID)
 		}
@@ -67,7 +67,7 @@ func TestGetRequestID(t *testing.T) {
 	t.Run("generates UUID when no x-request-id or trace", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/test", nil)
 
-		requestID := getRequestID(req)
+		requestID := getRequestID(req.Context(), req.Header)
 		// UUID should be 36 characters with dashes
 		if len(requestID) != 36 {
 			t.Errorf("expected UUID length 36, got %d", len(requestID))
@@ -85,9 +85,13 @@ func TestDebugRequestBody(t *testing.T) {
 		req := httptest.NewRequest("POST", "/test", strings.NewReader(body))
 		w := httptest.NewRecorder()
 
-		result, err := debugRequestBody(w, req, logger)
+		result, captured, err := debugRequestBody(w, req, logger)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !captured {
+			t.Fatal("expected the body to be captured")
 		}
 
 		if result != body {
@@ -115,7 +119,7 @@ func TestWriteResponseJSON(t *testing.T) {
 		w := httptest.NewRecorder()
 		body := map[string]string{"message": "test"}
 
-		writeResponseJSON(w, http.StatusOK, body, logger)
+		writeResponseJSON(w, http.StatusOK, contentTypeJSON, body, logger)
 
 		if w.Code != http.StatusOK {
 			t.Errorf("expected status 200, got %d", w.Code)

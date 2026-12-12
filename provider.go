@@ -208,7 +208,7 @@ func setupOTelMetricsProvider(
 
 	var err error
 
-	if config.DisableGoMetrics != nil && !*config.DisableGoMetrics {
+	if config.DisableGoMetrics != nil && *config.DisableGoMetrics {
 		// disable default process and go collector metrics
 		prometheus.Unregister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 		prometheus.Unregister(collectors.NewGoCollector())

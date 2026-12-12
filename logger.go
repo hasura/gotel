@@ -159,7 +159,7 @@ func GetRequestLogger(r *http.Request) *slog.Logger {
 		return logger
 	}
 
-	requestID := getRequestID(r)
+	requestID := getRequestID(ctx, r.Header)
 
 	return logger.With(slog.String("request_id", requestID))
 }
