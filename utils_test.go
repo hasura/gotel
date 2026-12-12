@@ -43,7 +43,7 @@ func TestGetRequestID(t *testing.T) {
 		req := httptest.NewRequest("GET", "/test", nil)
 		req.Header.Set("x-request-id", "test-request-id")
 
-		requestID := getRequestID(req)
+		requestID := getRequestID(req.Context(), req.Header)
 		if requestID != "test-request-id" {
 			t.Errorf("expected 'test-request-id', got '%s'", requestID)
 		}
@@ -58,7 +58,7 @@ func TestGetRequestID(t *testing.T) {
 		}))
 		req = req.WithContext(ctx)
 
-		requestID := getRequestID(req)
+		requestID := getRequestID(req.Context(), req.Header)
 		if requestID != "0102030405060708090a0b0c0d0e0f10" {
 			t.Errorf("expected trace ID '0102030405060708090a0b0c0d0e0f10', got '%s'", requestID)
 		}
@@ -67,7 +67,7 @@ func TestGetRequestID(t *testing.T) {
 	t.Run("generates UUID when no x-request-id or trace", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/test", nil)
 
-		requestID := getRequestID(req)
+		requestID := getRequestID(req.Context(), req.Header)
 		// UUID should be 36 characters with dashes
 		if len(requestID) != 36 {
 			t.Errorf("expected UUID length 36, got %d", len(requestID))

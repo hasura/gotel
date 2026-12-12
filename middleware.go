@@ -148,7 +148,8 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		defer span.End()
 	}
 
-	requestID := getRequestID(r)
+	// Use ctx (not r.Context()) so the request ID falls back to the server span's trace ID.
+	requestID := getRequestID(ctx, r.Header)
 	logger := tm.Exporters.Logger.With(
 		slog.String("request_id", requestID),
 		slog.String("type", "http-log"),
@@ -361,17 +362,33 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 
 	defer func() {
 		if err := recover(); err != nil {
+			if err == http.ErrAbortHandler { //nolint:errorlint,err113
+				// The handler intentionally aborted the response. Release the active
+				// request counter and re-panic so net/http can abort the connection.
+				tm.ActiveRequestsMetric.Add(ctx, -1, activeRequestsAttrSet)
+				span.SetStatus(codes.Error, "handler aborted")
+
+				panic(err)
+			}
+
+			// Capture before traceResponse so we know whether the handler already
+			// started the response.
+			headerWritten := ww.Status() != 0
 			statusCode := http.StatusInternalServerError
 			traceResponse(statusCode, err)
 
-			writeResponseJSON(w, statusCode, map[string]any{
-				"status":   statusCode,
-				"title":    http.StatusText(statusCode),
-				"instance": r.URL.Path,
-				"extensions": map[string]any{
-					"cause": err,
-				},
-			}, logger)
+			// Writing a second status line and appending JSON to a partially sent
+			// response would corrupt it, so only write the error body if nothing was sent.
+			if !headerWritten {
+				writeResponseJSON(w, statusCode, map[string]any{
+					"status":   statusCode,
+					"title":    http.StatusText(statusCode),
+					"instance": r.URL.Path,
+					"extensions": map[string]any{
+						"cause": err,
+					},
+				}, logger)
+			}
 
 			errBytes, jsonErr := json.Marshal(err)
 			if jsonErr != nil {
@@ -389,11 +406,9 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 	tm.Next.ServeHTTP(ww, rr)
 
 	statusCode := ww.Status()
-
-	if statusCode >= http.StatusBadRequest {
-		traceResponse(statusCode, nil)
-
-		return
+	if statusCode == 0 {
+		// The handler wrote nothing; net/http sends an implicit 200 OK.
+		statusCode = http.StatusOK
 	}
 
 	traceResponse(statusCode, nil)
@@ -449,7 +464,8 @@ func WithSensitivePatterns(patterns []string) TracingMiddlewareOption {
 // By default, metrics and health check endpoints are added to avoid noisy logs.
 func WithDebugPaths(paths []string) TracingMiddlewareOption {
 	return func(tmo *tracingMiddlewareOptions) {
-		tmo.DebugPaths = append(tmo.DebugPaths, paths...)
+		// Request paths are lower-cased before matching, so normalize here too.
+		tmo.DebugPaths = append(tmo.DebugPaths, otelutils.NormalizeStrings(paths)...)
 	}
 }
 

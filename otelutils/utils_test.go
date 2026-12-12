@@ -111,6 +111,18 @@ func TestEvaluateSensitiveHeader(t *testing.T) {
 			IsSensitive: true,
 		},
 		{
+			Name:        "cookie header",
+			Input:       "Cookie",
+			ExpectedKey: "cookie",
+			IsSensitive: true,
+		},
+		{
+			Name:        "set-cookie header",
+			Input:       "Set-Cookie",
+			ExpectedKey: "set-cookie",
+			IsSensitive: true,
+		},
+		{
 			Name:        "content-type header",
 			Input:       "Content-Type",
 			ExpectedKey: "content-type",

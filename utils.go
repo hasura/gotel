@@ -2,6 +2,7 @@ package gotel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -25,13 +26,15 @@ func getDefaultPtr[T any](value *T, defaultValue *T) *T {
 	return value
 }
 
-func getRequestID(r *http.Request) string {
-	requestID := r.Header.Get("X-Request-ID")
+// getRequestID returns the X-Request-ID header if present, otherwise the trace ID
+// of the span in ctx, otherwise a random UUID.
+func getRequestID(ctx context.Context, header http.Header) string {
+	requestID := header.Get("X-Request-ID")
 	if requestID != "" {
 		return requestID
 	}
 
-	spanContext := trace.SpanContextFromContext(r.Context())
+	spanContext := trace.SpanContextFromContext(ctx)
 	if spanContext.HasTraceID() {
 		return spanContext.TraceID().String()
 	}

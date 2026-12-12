@@ -34,6 +34,7 @@ var excludedSpanHeaderAttributes = map[string]bool{
 
 var sensitiveKeywords = []string{
 	"auth",
+	"cookie",
 	"password",
 	"key",
 	"secret",
