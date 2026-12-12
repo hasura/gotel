@@ -85,9 +85,13 @@ func TestDebugRequestBody(t *testing.T) {
 		req := httptest.NewRequest("POST", "/test", strings.NewReader(body))
 		w := httptest.NewRecorder()
 
-		result, err := debugRequestBody(w, req, logger)
+		result, captured, err := debugRequestBody(w, req, logger)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !captured {
+			t.Fatal("expected the body to be captured")
 		}
 
 		if result != body {
@@ -115,7 +119,7 @@ func TestWriteResponseJSON(t *testing.T) {
 		w := httptest.NewRecorder()
 		body := map[string]string{"message": "test"}
 
-		writeResponseJSON(w, http.StatusOK, body, logger)
+		writeResponseJSON(w, http.StatusOK, contentTypeJSON, body, logger)
 
 		if w.Code != http.StatusOK {
 			t.Errorf("expected status 200, got %d", w.Code)

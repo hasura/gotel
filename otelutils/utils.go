@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +42,115 @@ var sensitiveKeywords = []string{
 	"token",
 }
 
+// DefaultSensitiveQueryParams are the query parameter names (lower-case) whose values are
+// redacted from request URLs by default. They cover common credential, token and
+// pre-signed URL parameters.
+var DefaultSensitiveQueryParams = []string{
+	"access_token",
+	"refresh_token",
+	"id_token",
+	"token",
+	"jwt",
+	"code",
+	"api_key",
+	"api-key",
+	"apikey",
+	"key",
+	"secret",
+	"client_secret",
+	"password",
+	"passwd",
+	"pwd",
+	"auth",
+	"authorization",
+	"session",
+	"sessionid",
+	"session_id",
+	"signature",
+	"sig",
+	"x-amz-credential",
+	"x-amz-security-token",
+	"x-amz-signature",
+	"x-goog-credential",
+	"x-goog-signature",
+}
+
 var errInvalidHostPort = errors.New("invalid host port")
+
+// NewStringSet normalizes the input strings with NormalizeStrings and returns them as a set.
+// Empty strings are dropped.
+func NewStringSet(values []string) map[string]struct{} {
+	result := make(map[string]struct{}, len(values))
+
+	for _, value := range NormalizeStrings(values) {
+		if value != "" {
+			result[value] = struct{}{}
+		}
+	}
+
+	return result
+}
+
+// RedactURL returns the URL as a string with the values of sensitive query parameters
+// replaced by MaskString. Parameter names are compared case-insensitively against
+// sensitiveParams, whose keys must be lower-case (see NewStringSet).
+// The order and encoding of the other parameters are preserved, and any password in the
+// user info is masked as in url.URL.Redacted.
+func RedactURL(u *url.URL, sensitiveParams map[string]struct{}) string {
+	if u == nil {
+		return ""
+	}
+
+	if u.RawQuery == "" || len(sensitiveParams) == 0 {
+		return u.Redacted()
+	}
+
+	rawQuery, changed := redactRawQuery(u.RawQuery, sensitiveParams)
+	if !changed {
+		return u.Redacted()
+	}
+
+	clone := *u
+	clone.RawQuery = rawQuery
+
+	return clone.Redacted()
+}
+
+func redactRawQuery(rawQuery string, sensitiveParams map[string]struct{}) (string, bool) {
+	var (
+		builder strings.Builder
+		changed bool
+	)
+
+	builder.Grow(len(rawQuery))
+
+	for i, segment := range strings.Split(rawQuery, "&") {
+		if i > 0 {
+			builder.WriteByte('&')
+		}
+
+		rawKey, _, hasValue := strings.Cut(segment, "=")
+
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			key = rawKey
+		}
+
+		if _, ok := sensitiveParams[strings.ToLower(key)]; ok && hasValue {
+			builder.WriteString(rawKey)
+			builder.WriteByte('=')
+			builder.WriteString(MaskString)
+
+			changed = true
+
+			continue
+		}
+
+		builder.WriteString(segment)
+	}
+
+	return builder.String(), changed
+}
 
 // SetSpanHeaderAttributes sets header attributes to the otel span.
 func SetSpanHeaderAttributes(

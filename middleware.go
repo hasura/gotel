@@ -1,8 +1,6 @@
 package gotel
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -37,7 +35,8 @@ func NewTracingMiddleware(
 	options ...TracingMiddlewareOption,
 ) func(http.Handler) http.Handler {
 	tmOptions := &tracingMiddlewareOptions{
-		DebugPaths: []string{"/metrics", "/health", "/healthz"},
+		DebugPaths:           []string{"/metrics", "/health", "/healthz"},
+		SensitiveQueryParams: otelutils.NewStringSet(otelutils.DefaultSensitiveQueryParams),
 	}
 
 	for _, option := range options {
@@ -127,11 +126,10 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 
 	_, port, _ := otelutils.SplitHostPort(r.Host, urlScheme)
 
+	methodAttr, knownMethod := normalizeHTTPMethod(r.Method)
+
 	metricAttrs := []attribute.KeyValue{
-		{
-			Key:   semconv.HTTPRequestMethodKey,
-			Value: attribute.StringValue(r.Method),
-		},
+		methodAttr,
 		semconv.URLScheme(urlScheme),
 		semconv.ServerAddress(r.Host),
 		semconv.ServerPort(port),
@@ -141,7 +139,7 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		ctx, span = tm.Exporters.Tracer.Start(
 			otel.GetTextMapPropagator().
 				Extract(r.Context(), propagation.HeaderCarrier(r.Header)),
-			tm.Options.getRequestSpanName(r),
+			tm.Options.getRequestSpanName(r, knownMethod),
 			trace.WithSpanKind(trace.SpanKindServer),
 		)
 
@@ -164,6 +162,11 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 	span.SetAttributes(metricAttrs...)
 	span.SetAttributes(semconv.ClientAddress(r.RemoteAddr))
 
+	if !knownMethod {
+		// Spans are per request, so the raw value is safe to keep here for debugging.
+		span.SetAttributes(semconv.HTTPRequestMethodOriginal(r.Method))
+	}
+
 	if tm.Options.HighCardinalityMetrics {
 		metricAttrs = append(metricAttrs, semconv.URLPath(r.URL.Path))
 	}
@@ -179,9 +182,11 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		protocolAttr,
 	)
 
+	redactedURL := otelutils.RedactURL(r.URL, tm.Options.SensitiveQueryParams)
+
 	span.SetAttributes(
 		protocolAttr,
-		semconv.URLFull(r.URL.String()),
+		semconv.URLFull(redactedURL),
 		semconv.UserAgentOriginal(r.UserAgent()),
 	)
 
@@ -205,7 +210,7 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 
 	var (
 		ww             WrapResponseWriter
-		responseReader *bytes.Buffer
+		responseReader *cappedBuffer
 		bodyStr        string
 	)
 
@@ -218,7 +223,8 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 	}
 
 	if isDebug {
-		responseReader = &bytes.Buffer{}
+		// The capped buffer bounds memory even if a custom wrapper tees every write.
+		responseReader = newCappedBuffer(maxLogBodySize)
 		ww.Tee(responseReader)
 	}
 
@@ -273,7 +279,7 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 		requestLogAttrs := make([]slog.Attr, 0, 6)
 		requestLogAttrs = append(
 			requestLogAttrs,
-			slog.String("url", r.URL.String()),
+			slog.String("url", redactedURL),
 			slog.String("method", r.Method),
 			slog.String("remote_address", r.RemoteAddr),
 			otelutils.NewHeaderMatrixLogGroupAttrs("headers", requestLogHeaders),
@@ -296,8 +302,8 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 			otelutils.NewHeaderMatrixLogGroupAttrs("headers", responseLogHeaders),
 		)
 
-		// skip printing very large responses.
-		if responseReader != nil {
+		// Omit bodies larger than maxLogBodySize instead of logging a partial body.
+		if responseReader != nil && !responseReader.Truncated() && bytesWritten <= maxLogBodySize {
 			responseBody := responseReader.String()
 			responseLogAttrs = append(responseLogAttrs, slog.String("body", responseBody))
 			span.SetAttributes(attribute.String("http.response.body", responseBody))
@@ -341,9 +347,7 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 
 	if isDebug && r.Body != nil && r.Body != http.NoBody &&
 		otelutils.IsContentTypeDebuggable(r.Header.Get(contentTypeHeader)) {
-		var err error
-
-		bodyStr, err = debugRequestBody(ww, r, logger)
+		body, captured, err := debugRequestBody(ww, r, logger)
 		if err != nil {
 			statusCode := http.StatusUnprocessableEntity
 			traceResponse(statusCode, err)
@@ -352,8 +356,11 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 			return
 		}
 
-		span.SetAttributes(attribute.String("http.request.body", bodyStr))
-		requestBodySize = int64(len(bodyStr))
+		if captured {
+			bodyStr = body
+			span.SetAttributes(attribute.String("http.request.body", bodyStr))
+			requestBodySize = int64(len(bodyStr))
+		}
 	}
 
 	if requestBodySize > 0 {
@@ -380,22 +387,18 @@ func (tm *tracingMiddleware) ServeHTTP( //nolint:gocognit,cyclop,funlen,maintidx
 			// Writing a second status line and appending JSON to a partially sent
 			// response would corrupt it, so only write the error body if nothing was sent.
 			if !headerWritten {
-				writeResponseJSON(w, statusCode, map[string]any{
-					"status":   statusCode,
-					"title":    http.StatusText(statusCode),
-					"instance": r.URL.Path,
-					"extensions": map[string]any{
-						"cause": err,
-					},
-				}, logger)
+				writePanicResponse(w, r, statusCode, requestID, err, tm.Options.ExposePanicDetails, logger)
 			}
 
-			errBytes, jsonErr := json.Marshal(err)
-			if jsonErr != nil {
-				span.SetAttributes(attribute.String("exception.error", fmt.Sprintf("%v", err)))
-			} else {
-				span.SetAttributes(attribute.String("exception.error", string(errBytes)))
+			// Record the panic as an exception event (exception.type / exception.message).
+			// The stack trace is already set on the span by traceResponse.
+			panicErr, ok := err.(error)
+			if !ok {
+				panicErr = fmt.Errorf("%v", err) //nolint:err113
 			}
+
+			span.RecordError(panicErr)
+			span.SetAttributes(attribute.String("exception.error", fmt.Sprint(err)))
 		}
 	}()
 
@@ -419,10 +422,52 @@ type tracingMiddlewareOptions struct {
 	AllowedRequestHeaders     []string
 	AllowedResponseHeaders    []string
 	SensitivePatterns         []string
+	SensitiveQueryParams      map[string]struct{}
 	ResponseWriterWrapperFunc NewWrapResponseWriterFunc
 	CustomAttributesFunc      CustomAttributesFunc
 	HighCardinalitySpans      bool
 	HighCardinalityMetrics    bool
+	ExposePanicDetails        bool
+}
+
+// writePanicResponse writes an RFC 9457 problem details response for a recovered panic.
+// The panic value is only included when exposeDetails is true, because it can contain
+// internal details such as queries, file paths or credentials. The request ID is always
+// included so clients can quote it and operators can find the matching log and trace.
+func writePanicResponse(
+	w http.ResponseWriter,
+	r *http.Request,
+	statusCode int,
+	requestID string,
+	recovered any,
+	exposeDetails bool,
+	logger *slog.Logger,
+) {
+	extensions := map[string]any{
+		"request_id": requestID,
+	}
+
+	if exposeDetails {
+		extensions["cause"] = fmt.Sprint(recovered)
+	}
+
+	writeResponseJSON(w, statusCode, contentTypeProblemJSON, map[string]any{
+		"type":       "about:blank",
+		"status":     statusCode,
+		"title":      http.StatusText(statusCode),
+		"instance":   r.URL.Path,
+		"extensions": extensions,
+	}, logger)
+}
+
+// WithExposePanicDetails sets whether the recovered panic value is returned to the client in the
+// "extensions.cause" field of the 500 response. It is disabled by default because panic values
+// can leak internal details; enable it only for development. The panic value and stack trace
+// are always recorded in logs and spans.
+func WithExposePanicDetails(enabled bool) TracingMiddlewareOption {
+	return func(tmo *tracingMiddlewareOptions) {
+		tmo.ExposePanicDetails = enabled
+	}
 }
 
 // CustomAttributesFunc abstracts a hook function to add custom attributes.
@@ -460,6 +505,16 @@ func WithSensitivePatterns(patterns []string) TracingMiddlewareOption {
 	}
 }
 
+// WithSensitiveQueryParams sets the query parameter names whose values are redacted from the
+// request URL in logs and spans. Names are matched case-insensitively and exactly.
+// The list replaces otelutils.DefaultSensitiveQueryParams, which apply when this option is not set.
+// Pass an empty slice to disable query parameter redaction.
+func WithSensitiveQueryParams(names []string) TracingMiddlewareOption {
+	return func(tmo *tracingMiddlewareOptions) {
+		tmo.SensitiveQueryParams = otelutils.NewStringSet(names)
+	}
+}
+
 // WithDebugPaths return an option to add request paths to be printed logs in the debug level.
 // By default, metrics and health check endpoints are added to avoid noisy logs.
 func WithDebugPaths(paths []string) TracingMiddlewareOption {
@@ -492,18 +547,25 @@ func ResponseWriterWrapperFunc(wrapper NewWrapResponseWriterFunc) TracingMiddlew
 	}
 }
 
-func (opts *tracingMiddlewareOptions) getRequestSpanName(req *http.Request) string {
+// getRequestSpanName builds the span name. Following the semantic conventions, unknown methods
+// are named "HTTP" so that clients cannot create arbitrary span names.
+func (opts *tracingMiddlewareOptions) getRequestSpanName(req *http.Request, knownMethod bool) string {
+	method := req.Method
+	if !knownMethod {
+		method = "HTTP"
+	}
+
 	if !opts.HighCardinalitySpans {
-		return req.Method
+		return method
 	}
 
 	if req.URL.Path == "" {
-		return req.Method + " /"
+		return method + " /"
 	}
 
 	if req.URL.Path[0] == '/' {
-		return req.Method + " " + req.URL.Path
+		return method + " " + req.URL.Path
 	}
 
-	return req.Method + " /" + req.URL.Path
+	return method + " /" + req.URL.Path
 }

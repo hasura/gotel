@@ -3,6 +3,7 @@ package otelutils
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -645,4 +646,93 @@ func TestNormalizeStrings(t *testing.T) {
 			t.Errorf("expected empty slice, got length %d", len(result))
 		}
 	})
+}
+
+func TestRedactURL(t *testing.T) {
+	defaults := NewStringSet(DefaultSensitiveQueryParams)
+
+	testCases := []struct {
+		Name     string
+		Input    string
+		Params   map[string]struct{}
+		Expected string
+	}{
+		{
+			Name:     "no query",
+			Input:    "/path",
+			Params:   defaults,
+			Expected: "/path",
+		},
+		{
+			Name:     "no sensitive params",
+			Input:    "/path?page=2&sort=asc",
+			Params:   defaults,
+			Expected: "/path?page=2&sort=asc",
+		},
+		{
+			Name:     "redacts default params and preserves order",
+			Input:    "/path?page=2&access_token=abc&q=x%20y&api_key=k",
+			Params:   defaults,
+			Expected: "/path?page=2&access_token=[REDACTED]&q=x%20y&api_key=[REDACTED]",
+		},
+		{
+			Name:     "case-insensitive and percent-encoded keys",
+			Input:    "/path?Access%5FToken=abc&TOKEN=t",
+			Params:   defaults,
+			Expected: "/path?Access%5FToken=[REDACTED]&TOKEN=[REDACTED]",
+		},
+		{
+			Name:     "repeated keys",
+			Input:    "/path?token=a&token=b",
+			Params:   defaults,
+			Expected: "/path?token=[REDACTED]&token=[REDACTED]",
+		},
+		{
+			Name:     "key without value is kept",
+			Input:    "/path?token&x=1",
+			Params:   defaults,
+			Expected: "/path?token&x=1",
+		},
+		{
+			Name:     "exact match only",
+			Input:    "/path?monkey=1&keyword=2",
+			Params:   defaults,
+			Expected: "/path?monkey=1&keyword=2",
+		},
+		{
+			Name:     "custom params replace defaults",
+			Input:    "/path?token=a&tenant=b",
+			Params:   NewStringSet([]string{" Tenant "}),
+			Expected: "/path?token=a&tenant=[REDACTED]",
+		},
+		{
+			Name:     "empty set disables redaction",
+			Input:    "/path?token=a",
+			Params:   NewStringSet(nil),
+			Expected: "/path?token=a",
+		},
+		{
+			Name:     "masks user info password",
+			Input:    "https://user:pass@example.com/path?token=a",
+			Params:   defaults,
+			Expected: "https://user:xxxxx@example.com/path?token=[REDACTED]",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			u, err := url.Parse(tc.Input)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := RedactURL(u, tc.Params); got != tc.Expected {
+				t.Errorf("expected %q, got %q", tc.Expected, got)
+			}
+		})
+	}
+
+	if got := RedactURL(nil, defaults); got != "" {
+		t.Errorf("expected empty string for nil URL, got %q", got)
+	}
 }
